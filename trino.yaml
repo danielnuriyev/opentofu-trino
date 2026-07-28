@@ -4,6 +4,16 @@ metadata:
   name: trino
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-credentials
+  namespace: trino
+type: Opaque
+stringData:
+  accesskey: admin
+  secretkey: password
+---
+apiVersion: v1
 kind: ConfigMap
 metadata:
   name: trino-config
@@ -27,12 +37,47 @@ data:
     -Xmx1G
     -XX:+ExitOnOutOfMemoryError
     -XX:-OmitStackTraceInFastThrow
+    -Dcom.sun.management.jmxremote=true
+    -Dcom.sun.management.jmxremote.port=9999
+    -Dcom.sun.management.jmxremote.rmi.port=9999
+    -Dcom.sun.management.jmxremote.local.only=true
+    -Dcom.sun.management.jmxremote.authenticate=false
+    -Dcom.sun.management.jmxremote.ssl=false
+    -Djava.rmi.server.hostname=127.0.0.1
   tpch.properties: |
     connector.name=tpch
     tpch.splits-per-node=4
   memory.properties: |
     connector.name=memory
     memory.max-data-per-node=128MB
+  iceberg.properties: |
+    connector.name=iceberg
+    iceberg.catalog.type=rest
+    iceberg.rest-catalog.uri=http://iceberg-rest.minio.svc.cluster.local:8181
+    iceberg.rest-catalog.warehouse=s3://warehouse/
+    fs.s3.enabled=true
+    s3.endpoint=http://minio.minio.svc.cluster.local:9000
+    s3.aws-access-key=admin
+    s3.aws-secret-key=password
+    s3.path-style-access=true
+    s3.region=us-east-1
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trino-jmx-exporter
+  namespace: trino
+  labels:
+    app: trino
+data:
+  config.yaml: |
+    hostPort: 127.0.0.1:9999
+    startDelaySeconds: 0
+    ssl: false
+    lowercaseOutputName: false
+    lowercaseOutputLabelNames: false
+    rules:
+      - pattern: ".*"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -51,9 +96,35 @@ spec:
       labels:
         app: trino
     spec:
+      initContainers:
+        - name: init-logs
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - mkdir -p /var/log/trino && chmod 777 /var/log/trino
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/trino
+        - name: fetch-jmx-exporter
+          image: curlimages/curl:8.5.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -euo pipefail
+              curl -fsSL -o /jmx/jmx_prometheus_httpserver.jar \
+                https://repo1.maven.org/maven2/io/prometheus/jmx/jmx_prometheus_httpserver/1.0.1/jmx_prometheus_httpserver-1.0.1.jar
+          volumeMounts:
+            - name: jmx-jar
+              mountPath: /jmx
       containers:
         - name: trino
           image: trinodb/trino:483
+          command:
+            - /bin/bash
+            - -c
+            - exec /usr/lib/trino/bin/run-trino >> /var/log/trino/trino.log 2>&1
           ports:
             - containerPort: 8080
               name: http
@@ -73,8 +144,13 @@ spec:
             - name: config
               mountPath: /etc/trino/catalog/memory.properties
               subPath: memory.properties
+            - name: config
+              mountPath: /etc/trino/catalog/iceberg.properties
+              subPath: iceberg.properties
             - name: data
               mountPath: /data/trino
+            - name: logs
+              mountPath: /var/log/trino
           readinessProbe:
             httpGet:
               path: /v1/info
@@ -94,11 +170,87 @@ spec:
             limits:
               memory: "2Gi"
               cpu: "1000m"
+        - name: jmx-exporter
+          image: eclipse-temurin:17-jre-jammy
+          command:
+            - java
+            - -jar
+            - /jmx/jmx_prometheus_httpserver.jar
+            - "9404"
+            - /etc/jmx-exporter/config.yaml
+          ports:
+            - containerPort: 9404
+              name: metrics
+          volumeMounts:
+            - name: jmx-exporter-config
+              mountPath: /etc/jmx-exporter
+            - name: jmx-jar
+              mountPath: /jmx
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
+        - name: log-sync
+          image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: accesskey
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: secretkey
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -euo pipefail
+              until mc alias set minio http://minio.minio.svc.cluster.local:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
+                echo "waiting for minio"
+                sleep 5
+              done
+              mc mb minio/warehouse --ignore-existing
+              while true; do
+                for f in /var/log/trino/*; do
+                  [ -f "$f" ] || continue
+                  mc cp "$f" "minio/warehouse/logs/trino/${POD_NAME}/$(basename "$f")" || true
+                done
+                sleep 15
+              done
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log/trino
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "100m"
       volumes:
         - name: config
           configMap:
             name: trino-config
         - name: data
+          emptyDir: {}
+        - name: jmx-jar
+          emptyDir: {}
+        - name: jmx-exporter-config
+          configMap:
+            name: trino-jmx-exporter
+        - name: logs
           emptyDir: {}
 ---
 apiVersion: v1
@@ -115,3 +267,23 @@ spec:
     - name: http
       port: 8080
       targetPort: 8080
+    - name: metrics
+      port: 9404
+      targetPort: 9404
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: trino
+  namespace: trino
+  labels:
+    app: trino
+    release: kube-prometheus
+spec:
+  selector:
+    matchLabels:
+      app: trino
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s

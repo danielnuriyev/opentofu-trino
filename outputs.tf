@@ -22,5 +22,6 @@ output "verify" {
     kubectl port-forward -n trino svc/trino 8085:8080
     curl http://localhost:8085/v1/info
     curl -H 'X-Trino-User: test' --data 'SHOW CATALOGS' http://localhost:8085/v1/statement
+    curl -H 'X-Trino-User: test' --data 'SELECT id, doc_key, metric_value FROM iceberg.cdc.events LIMIT 3' http://localhost:8085/v1/statement
   EOT
 }
